@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -79,6 +80,16 @@ class SettingsTab(QWidget):
 
         layout.addWidget(divider())
 
+        layout.addWidget(section_title(tr("settings.restore")))
+        self.auto_restore_check = QCheckBox(tr("settings.auto_restore"))
+        self.auto_restore_check.setStyleSheet(
+            f"color: {COLORS['text_primary']}; font-size: 12px;"
+        )
+        layout.addWidget(self.auto_restore_check)
+        layout.addWidget(hint(tr("settings.auto_restore_hint")))
+
+        layout.addWidget(divider())
+
         layout.addWidget(section_title(tr("settings.data_folder")))
         data_row = QHBoxLayout()
         data_row.setSpacing(10)
@@ -145,6 +156,12 @@ class SettingsTab(QWidget):
             return
         QMessageBox.warning(self, tr("settings.invalid.title"), tr("settings.invalid.text"))
 
+    def set_auto_restore(self, enabled: bool) -> None:
+        self.auto_restore_check.setChecked(bool(enabled))
+
+    def get_auto_restore(self) -> bool:
+        return self.auto_restore_check.isChecked()
+
     def set_game_path(self, path: str) -> None:
         self.game_path_input.setText(str(path))
 
@@ -166,6 +183,7 @@ class SettingsTab(QWidget):
         settings = storage.load_settings(settings_path)
         settings["game_path"] = self.get_game_path()
         settings["language"] = self.get_language()
+        settings["auto_restore"] = self.get_auto_restore()
         if not storage.save_settings(settings_path, settings):
             QMessageBox.critical(
                 self, tr("error.title"), tr("settings.save_failed", error=str(settings_path))

@@ -37,6 +37,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 SETTINGS_FILE = APP_DATA / "settings.json"
+GAME_START_TIMEOUT = 150
 SORT_KEYS = ("popular", "new", "rating", "downloads")
 SORT_VALUES = ("trending", "new", "rating", "downloads")
 
@@ -616,20 +617,33 @@ class AppController(QObject):
         self._watch_game_process()
 
     def _watch_game_process(self) -> None:
+        state = {"seen_running": False, "deadline": time.monotonic() + GAME_START_TIMEOUT}
+
         def check() -> None:
             running = self.process_monitor.is_rocket_league_running()
-            self.window.topbar.set_play_state(running)
-            if not running:
-                if self.slots.customized_slots():
-                    restored = self.map_manager.deactivate_all()
-                    if restored:
-                        logger.info("Game closed, %s original slot(s) restored", restored)
-                self.window.topbar.set_status(tr("status.original"), "success")
-                self._refresh_library()
+            if running:
+                state["seen_running"] = True
+                self.window.topbar.set_play_state(True)
+                QTimer.singleShot(2000, check)
                 return
-            QTimer.singleShot(2000, check)
 
-        QTimer.singleShot(2000, check)
+            if not state["seen_running"]:
+                if time.monotonic() < state["deadline"]:
+                    QTimer.singleShot(1000, check)
+                    return
+                logger.info("Game did not start within %s s, files left untouched", GAME_START_TIMEOUT)
+                self.window.topbar.set_play_state(False)
+                return
+
+            self.window.topbar.set_play_state(False)
+            if self._auto_restore_enabled() and self.slots.customized_slots():
+                restored = self.map_manager.deactivate_all()
+                if restored:
+                    logger.info("Game closed, %s original slot(s) restored", restored)
+            self._refresh_protection_status()
+            self._refresh_library()
+
+        QTimer.singleShot(1500, check)
 
     def _on_activate_requested(self, item_id: str) -> None:
         if not self.game_path:
@@ -752,12 +766,15 @@ class AppController(QObject):
 
     def _start_process_monitoring(self) -> None:
         async def monitor() -> None:
-            logger.info("Waiting for RocketLeague.exe to close")
-            exited = await self.process_monitor.wait_for_process_exit()
+            logger.info("Waiting for RocketLeague.exe to start and then close")
+            exited = await self.process_monitor.wait_for_game(GAME_START_TIMEOUT)
             if not exited:
-                logger.info("Game was not running, nothing to restore")
+                logger.info("Game never started, files left untouched")
                 return
-            logger.info("Game closed, restoring original map files")
+            logger.info("Game closed")
+            if not self._auto_restore_enabled():
+                logger.info("Auto restore is off, installed maps stay in place")
+                return
             restored = self.map_manager.deactivate_all()
             if restored:
                 logger.info("%s slot(s) restored automatically", restored)
@@ -766,8 +783,13 @@ class AppController(QObject):
 
         self.worker.submit(monitor())
 
+    def _auto_restore_enabled(self) -> bool:
+        return bool(storage.load_settings(SETTINGS_FILE).get("auto_restore", False))
+
     def restore_on_shutdown(self) -> None:
         if not self.game_path:
+            return
+        if not self._auto_restore_enabled():
             return
         if not self.slots.customized_slots():
             return

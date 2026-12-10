@@ -114,9 +114,9 @@ no longer need to reinstall a map before every session.
 - Library cards show a yellow badge with the slot where the map is installed.
 - The top bar reports `Original files intact`, `Custom map active`, or `N custom maps active`.
 - **Restore original file** returns every modified slot to its original file.
-- Originals are restored automatically:
-  - when Rocket League closes while CellHub is running;
-  - when CellHub itself is closed while the game is still running.
+- Installed maps **stay in their slots between sessions** — that is the point of slots.
+- Optional in Settings: **Restore original files automatically after the game closes**. It is off by
+  default; when enabled, originals come back after each play session and on application exit.
 - Every step is written to `%APPDATA%\CellHub\app.log`.
 
 ## Multiplayer
@@ -157,8 +157,18 @@ download: completed, 100%, stored in the library, panel showed speed and percent
 slots: 24 discovered, two maps installed into two slots at once, third slot untouched
 slot suggestion: "Cosmic Rings" → Cosmic, "Double Goal" → DoubleGoal, unknown → Underpass
 real install: activate into Underpass → "Custom map active", restore → byte-identical original
-auto restore: game file returned after the game process exits
+play: no restore while the game is still starting, maps survive a play session by default
+auto restore off: after the game closes the map stays installed ("Custom map active")
+auto restore on: after the game closes the original returns ("Original files intact")
 ```
+
+## 1.2.0 changes
+
+- Fixed a bug where pressing **Play** restored every slot: the watcher checked the process 1.5 s
+  after launch, saw no game yet and treated it as "game closed". It now waits for the process to
+  appear (up to 150 s) and only restores after the game has actually run and exited.
+- Automatic restore is now a setting and is **off by default**, so installed maps persist between
+  sessions.
 
 ## Legal notice
 

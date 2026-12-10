@@ -7,8 +7,8 @@ import os
 import shutil
 from pathlib import Path
 
-APP_VERSION = "1.1.0"
-SCHEMA_VERSION = 2
+APP_VERSION = "1.2.0"
+SCHEMA_VERSION = 3
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +18,7 @@ DEFAULT_SETTINGS = {
     "language": "en",
     "game_path": "",
     "page_size": 24,
+    "auto_restore": False,
 }
 
 

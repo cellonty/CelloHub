@@ -35,6 +35,20 @@ class ProcessMonitor:
                 continue
         return None
 
+    async def wait_for_process_start(self, timeout: int = 120) -> bool:
+        started = time.monotonic()
+        while time.monotonic() - started < timeout:
+            if self.get_rocket_league_process() is not None:
+                return True
+            await asyncio.sleep(1)
+        return False
+
+    async def wait_for_game(self, start_timeout: int = 120, exit_timeout: int | None = None) -> bool:
+        if self.get_rocket_league_process() is None:
+            if not await self.wait_for_process_start(start_timeout):
+                return False
+        return await self.wait_for_process_exit(exit_timeout)
+
     async def wait_for_process_exit(self, timeout: int | None = None) -> bool:
         process = self.get_rocket_league_process()
         if process is None:

@@ -66,6 +66,7 @@ class MainWindow(QMainWindow):
 
         if settings.get("game_path"):
             self.settings_tab.set_game_path(settings["game_path"])
+        self.settings_tab.set_auto_restore(bool(settings.get("auto_restore", False)))
         self.settings_tab.set_language(str(settings.get("language") or "en"))
 
     def _switch_to(self, widget, button) -> None:
