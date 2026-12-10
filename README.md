@@ -1,0 +1,254 @@
+# CellHub
+
+A custom map manager for Rocket League (Epic Games Store). Browse a map catalog, open a map
+page, download maps and launch them in game — with automatic backup of the original file.
+
+![Workshop catalog](docs/workshop.png)
+
+<p align="center">
+  <img src="docs/library.png" width="49%" alt="Library">
+  <img src="docs/slots.png" width="49%" alt="Slot picker">
+</p>
+
+**No Steam required.** No Steam account, no Steam copy of the game, no SteamCMD. Map files are
+downloaded directly from open map libraries. Everything is built for the Epic Games Store
+version, and the interface ships in English and Russian (English by default).
+
+Stack: **Python 3.10+ / PySide6**, `aiohttp` + `BeautifulSoup4`, `psutil`, `Pillow`.
+
+## Run
+
+```bat
+install.bat
+run.bat
+```
+
+Or manually:
+
+```bash
+python -m pip install -r requirements.txt
+python main.py
+```
+
+Dependency versions are not pinned, so pip picks builds compatible with your Python
+(tested on Python 3.14 with PySide6 6.12.1).
+
+## Map sources
+
+Two open libraries, both browsed across all pages:
+
+| Source | Catalog |
+|---|---|
+| **bakkesplugins.com** | ~200 maps with direct `.zip` on their CDN, version history, ratings, downloads |
+| **lethamyr.com** | ~200 maps by Leth and featured community maps, direct `.zip` |
+
+Result: **405 maps** in the catalog, all downloadable without any account.
+
+Steam Workshop maps were removed on purpose. They cannot be downloaded without a Steam copy of
+the game, so listing them only produced dead ends.
+
+Other places were checked and are not usable:
+
+| Site | Status |
+|---|---|
+| rocketleaguemods.com | shut down (HTTP 404) |
+| gamebanana.com (Rocket League) | 12 items, no maps category |
+| rlgym.org, rlbot.org | bot tooling, no map downloads |
+| rlmapmakers, rlmm.io, custommaps.gg, mapository, ballistics | domain does not exist |
+
+## How downloads work
+
+1. The map is fetched as `.zip` from the source CDN and extracted.
+2. The `.udk` file is renamed to `.upk` when needed.
+3. The map file, `preview.jpg` and `info.json` are stored in `%APPDATA%\CellHub\maps\<id>\`.
+4. Progress is animated inside the card.
+
+If a map has no downloadable version, the app says so and suggests importing a `.upk` manually
+(**Add .upk file** in the Library tab).
+
+## Downloads panel
+
+A panel at the bottom of the window shows every download, Epic-style:
+
+- header with the number of downloads and overall percentage, collapsible with one click;
+- one row per map: name, animated progress bar, transferred size, current speed and percentage;
+- **Cancel** stops a running download immediately; finished entries show **Remove**;
+- **Clear finished** removes all completed, cancelled and failed rows;
+- the panel appears automatically on the first download and hides when empty;
+- a **Preparing map…** state covers the moment before data starts flowing.
+
+Downloads never block the interface: the network transfer is asynchronous, archive extraction runs
+in a worker thread, and progress signals are throttled to five updates per second.
+
+## Catalog behavior and pagination
+
+The catalog holds 405 maps but the grid never renders more than one page at a time.
+
+- **24 maps per page**, 17 pages, with a pager under the grid:
+  `‹  Page 3 of 17  ›` and `Showing 49–72 of 405`.
+- Switching a page takes about 100 ms, so browsing stays instant.
+- Search and sorting run locally over the whole catalog and reset the view to page 1; if a query
+  finds fewer than five local matches, the source is queried remotely as well.
+- Sorting: Popular, New, Top rated, Most downloads.
+- Covers are cached as 280×158 thumbnails, so full-size images are decoded once, not on every page.
+- The catalog loads from the sources page by page and publishes twice: an early batch for a fast
+  first screen, then the complete list.
+
+## Map details
+
+Clicking a card opens the map page: 16:9 cover, thumbnail gallery, star rating with vote count,
+author, size, dates, tags, subscribers and views, plus the full description with working links.
+Buttons: **Download** and **Open map page**.
+
+## Map slots and multiple installed maps
+
+The game ships 24 `Labs_*_P.upk` map slots. CellHub finds them automatically and lets you choose
+where to install a map, so **several maps stay installed at the same time** — one per slot — and you
+no longer need to reinstall a map before every session.
+
+- **Activate** opens a slot picker: every slot shows either *Original file* or the map it currently
+  holds, and the recommended slot is highlighted.
+- The recommendation comes from the map name: a map called *Cosmic Rings* prefers the Cosmic slot,
+  *Double Goal* the DoubleGoal slot, anything else falls back to Underpass.
+- Each slot keeps its own backup `%APPDATA%\CellHub\backups\<slot>.upk.bak`, created once.
+- Library cards show a yellow badge with the slot where the map is installed.
+- The top bar reports `Original files intact`, `Custom map active`, or `N custom maps active`.
+- **Restore original file** returns every modified slot to its original file.
+- Originals are restored automatically:
+  - when Rocket League closes while CellHub is running;
+  - when CellHub itself is closed while the game is still running.
+- Every step is written to `%APPDATA%\CellHub\app.log`.
+
+## Multiplayer
+
+Custom maps work in **private matches with friends**, not in matchmaking.
+
+- All players must install the same map into the same slot; the game only swaps local files, so a
+  mismatched or missing map causes desync or a crash.
+- Online playlists and public servers always use official maps, so custom maps cannot be used there.
+- Many maps are built for multiplayer: Sumo, Heatseeker, Hoops, Dropshot, Knockout, Free For All,
+  Sports and Mini Games.
+
+## Visual polish
+
+- Cards fade in with a staggered cascade when a catalog or library loads.
+- Hovering a card animates an accent border and a soft glow.
+- Download progress animates smoothly inside the card.
+- Switching tabs fades the new view in; the top bar hides on Settings.
+- The map page slides up on open, and switching gallery images cross-fades the cover.
+- The status badge and the Play button pulse when their state changes.
+- A thin indeterminate bar and a "Loading maps…" label show while the catalog loads.
+
+## Language
+
+Settings → Language. English is the default. Changing the language restarts CellHub so the whole
+interface is rebuilt in the selected language.
+
+## Verified
+
+```
+COMPILE_OK
+catalog: 405 maps  {bakkesplugins: 202, lethamyr: 203}
+pagination: 17 pages x 24 cards, last page 21 cards, next disabled on last page
+page switch: 100-135 ms (was 400-600 ms before thumbnail caching)
+UI timer drift while loading: max 0.15 s (was 5.0 s)
+search "dribble": 22 results on a single page
+download: completed, 100%, stored in the library, panel showed speed and percent
+slots: 24 discovered, two maps installed into two slots at once, third slot untouched
+slot suggestion: "Cosmic Rings" → Cosmic, "Double Goal" → DoubleGoal, unknown → Underpass
+real install: activate into Underpass → "Custom map active", restore → byte-identical original
+auto restore: game file returned after the game process exits
+```
+
+## Legal notice
+
+Unofficial project, not affiliated with Psyonix, Epic Games, Valve, bakkesplugins.com or
+lethamyr.com. "Rocket League" is a trademark of Psyonix LLC and is used only to describe the
+purpose of this tool.
+
+- The app contains and redistributes no game files and no maps; it downloads them from public
+  sites at the user's request.
+- Replacing `Labs_Underpass_P.upk` modifies game files, which may conflict with the Rocket League
+  user agreement. Use at your own risk.
+- The catalog is read from public pages. If a site owner asks to stop, that integration must be
+  removed.
+- Do not use custom maps in online matches: Easy Anti-Cheat.
+
+## Limitations
+
+- Sources may rate-limit frequent requests; retries with delays are built in.
+- Subscriber counts exist only on Steam, so they are not shown for these two sources.
+- Custom maps cannot be used in online matches.
+
+## Project layout
+
+```
+CellHub/
+├── main.py                        entry point, controller, background asyncio thread
+├── i18n.py                        English and Russian strings
+├── config.py                      paths, palette, constants
+├── requirements.txt, install.bat, run.bat
+├── assets/logo.png, logo.ico
+├── modules/
+│   ├── api/bakkesplugins.py       catalog, versions, direct .zip
+│   ├── api/lethamyr.py            catalog, direct .zip
+│   ├── files/backup.py            backups, activation, library
+│   ├── files/game_paths.py        game discovery and launch
+│   ├── files/preview_cache.py     async cover cache
+│   ├── process/monitor.py         waits for RocketLeague.exe to exit
+│   └── download/manager.py        download queue
+└── ui/
+    ├── main_window.py, styles.py, animations.py
+    └── widgets/ sidebar, topbar, workshop_tab, library_tab, settings_tab,
+                 map_card, map_details_dialog, dialogs
+```
+
+## User data and updates
+
+Everything the user creates lives in **`%APPDATA%\CellHub`**, outside the program folder. Updating
+CellHub — replacing the program files or installing a new build — therefore keeps the library,
+active slots, backups and settings intact.
+
+```
+%APPDATA%\CellHub\
+├── maps\<id>\info.json        one folder per map: file, preview.jpg, metadata, active_slot
+├── backups\<slot>.upk.bak     original game file for every modified slot
+├── previews\                  cover cache: originals and 280x158 thumbnails
+├── library.json               single index: every map, its slot, file, size
+├── settings.json              game path, language, page size, schema version
+├── instance.lock              prevents two copies from running at once
+└── app.log
+```
+
+### Library index
+
+`library.json` is the one place that answers “what is installed where”:
+
+```json
+{
+  "schema_version": 2,
+  "maps_count": 2,
+  "active_slots": {"Labs_Cosmic_P.upk": "Cosmic Rings"},
+  "maps": [
+    {"id": "320", "name": "Aim training - By CoCo", "active_slot": null,
+     "file": "AimTrainingRL.udk", "size_bytes": 80355172}
+  ]
+}
+```
+
+It is a derived index, rebuilt from `maps/*/info.json` on every start and after each change, so it
+can never drift from the real files.
+
+### Migrations
+
+On start CellHub checks `settings.json`:
+
+- missing file → defaults are written;
+- corrupt file → recreated, with the previous copy kept as `settings.json.bak`;
+- older `schema_version` → merged with new defaults and bumped;
+- leftovers cleaned: the obsolete `steamcmd` folder and empty map folders from interrupted downloads.
+
+Every migration step is logged to `app.log`. JSON writes are atomic: data goes to a temporary file
+and replaces the target, with the previous version kept as `.bak`.
+
+Only one copy of CellHub can run at a time, so two instances cannot overwrite each other's state.

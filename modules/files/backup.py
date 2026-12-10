@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import logging
+import re
+import shutil
+from pathlib import Path
+
+DEFAULT_SLOT = "Labs_Underpass_P.upk"
+SLOT_RE = re.compile(r"^Labs_.+_P\.upk$", re.IGNORECASE)
+EXCLUDED = ("oob", "mapimage", "sfx")
+
+logger = logging.getLogger(__name__)
+
+SUGGESTIONS = (
+    ("doublegoal", "Labs_DoubleGoal_P.upk"),
+    ("double_goal", "Labs_DoubleGoal_P.upk"),
+    ("cosmic", "Labs_Cosmic_P.upk"),
+    ("utopia", "Labs_Utopia_P.upk"),
+    ("basin", "Labs_Basin_P.upk"),
+    ("corridor", "Labs_Corridor_P.upk"),
+    ("octagon", "Labs_Octagon_P.upk"),
+    ("pillarwings", "Labs_PillarWings_P.upk"),
+    ("wings", "Labs_PillarWings_P.upk"),
+    ("pillarheat", "Labs_PillarHeat_P.upk"),
+    ("pillarglass", "Labs_PillarGlass_P.upk"),
+    ("galleon", "Labs_Galleon_P.upk"),
+    ("circlepillars", "Labs_CirclePillars_P.upk"),
+    ("holyfield", "Labs_Holyfield_P.upk"),
+)
+
+
+def slot_display_name(slot: str) -> str:
+    name = slot[:-4] if slot.lower().endswith(".upk") else slot
+    if name.lower().startswith("labs_"):
+        name = name[5:]
+    if name.lower().endswith("_p"):
+        name = name[:-2]
+    return name.replace("_", " ")
+
+
+def suggest_slot(map_name: str, available: list[str]) -> str:
+    normalized = re.sub(r"[^a-z0-9]", "", (map_name or "").lower())
+    for key, slot in SUGGESTIONS:
+        if key in normalized and slot in available:
+            return slot
+    if DEFAULT_SLOT in available:
+        return DEFAULT_SLOT
+    return available[0] if available else DEFAULT_SLOT
+
+
+class SlotManager:
+    def __init__(self, game_root: Path | None, backup_dir: Path):
+        self.game_root = Path(game_root) if game_root else None
+        self.backup_dir = Path(backup_dir)
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def cooked_dir(self) -> Path | None:
+        if self.game_root is None:
+            return None
+        return self.game_root / "TAGame" / "CookedPCConsole"
+
+    def available_slots(self) -> list[str]:
+        cooked = self.cooked_dir
+        if cooked is None or not cooked.exists():
+            return []
+        slots = []
+        for entry in cooked.iterdir():
+            if not entry.is_file() or not SLOT_RE.match(entry.name):
+                continue
+            lower = entry.name.lower()
+            if any(marker in lower for marker in EXCLUDED):
+                continue
+            slots.append(entry.name)
+        return sorted(slots)
+
+    def slot_path(self, slot: str) -> Path | None:
+        cooked = self.cooked_dir
+        if cooked is None:
+            return None
+        return cooked / slot
+
+    def backup_path(self, slot: str) -> Path:
+        return self.backup_dir / f"{slot}.bak"
+
+    def has_backup(self, slot: str) -> bool:
+        return self.backup_path(slot).exists()
+
+    def create_backup(self, slot: str) -> bool:
+        if self.has_backup(slot):
+            return True
+        source = self.slot_path(slot)
+        if source is None or not source.exists():
+            logger.error("Slot file not found: %s", slot)
+            return False
+        try:
+            shutil.copy2(source, self.backup_path(slot))
+            return True
+        except OSError as exc:
+            logger.error("Could not back up %s: %s", slot, exc)
+            return False
+
+    def is_customized(self, slot: str) -> bool:
+        backup = self.backup_path(slot)
+        current = self.slot_path(slot)
+        if not backup.exists() or current is None or not current.exists():
+            return False
+        try:
+            if current.stat().st_size != backup.stat().st_size:
+                return True
+            return current.read_bytes() != backup.read_bytes()
+        except OSError:
+            return False
+
+    def customized_slots(self) -> list[str]:
+        return [slot for slot in self.available_slots() if self.is_customized(slot)]
+
+    def activate(self, slot: str, source_file: Path) -> bool:
+        if not self.create_backup(slot):
+            return False
+        target = self.slot_path(slot)
+        if target is None:
+            return False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(source_file), target)
+            return True
+        except OSError as exc:
+            logger.error("Could not write %s: %s", slot, exc)
+            return False
+
+    def restore(self, slot: str) -> bool:
+        backup = self.backup_path(slot)
+        target = self.slot_path(slot)
+        if not backup.exists() or target is None:
+            return False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(backup, target)
+            return True
+        except OSError as exc:
+            logger.error("Could not restore %s: %s", slot, exc)
+            return False
+
+    def restore_all(self) -> int:
+        restored = 0
+        for slot in self.customized_slots():
+            if self.restore(slot):
+                restored += 1
+        return restored
+
+
+class MapFileManager:
+    def __init__(self, maps_dir: Path, slots: SlotManager):
+        self.maps_dir = Path(maps_dir)
+        self.slots = slots
+        self.maps_dir.mkdir(parents=True, exist_ok=True)
+
+    def map_dir(self, item_id: str) -> Path:
+        return self.maps_dir / str(item_id)
+
+    def save_map_info(self, item_id: str, info: dict) -> bool:
+        from modules.storage import write_json
+
+        directory = self.map_dir(item_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        saved = write_json(directory / "info.json", info)
+        if saved:
+            self.rebuild_index()
+        return saved
+
+    def rebuild_index(self) -> None:
+        from modules.storage import APP_VERSION, SCHEMA_VERSION, write_json
+
+        maps = []
+        active_slots: dict[str, str] = {}
+        for directory in sorted(self.maps_dir.iterdir()):
+            if not directory.is_dir():
+                continue
+            info = self.load_map_info(directory.name)
+            if not info:
+                continue
+            files = self.map_files(directory.name)
+            slot = info.get("active_slot")
+            if slot and not self.slots.is_customized(slot):
+                slot = None
+            if slot:
+                active_slots[slot] = str(info.get("name") or directory.name)
+            maps.append(
+                {
+                    "id": str(info.get("id") or directory.name),
+                    "name": info.get("name"),
+                    "author": info.get("author"),
+                    "source": info.get("source"),
+                    "active_slot": slot,
+                    "file": files[0].name if files else None,
+                    "size_bytes": sum(
+                        path.stat().st_size for path in directory.rglob("*") if path.is_file()
+                    ),
+                    "downloaded_at": info.get("downloaded_at"),
+                }
+            )
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "app_version": APP_VERSION,
+            "updated_at": datetime.now().isoformat(),
+            "maps_count": len(maps),
+            "active_slots": active_slots,
+            "maps": maps,
+        }
+        write_json(self.maps_dir.parent / "library.json", payload)
+
+    def load_map_info(self, item_id: str) -> dict:
+        try:
+            path = self.map_dir(item_id) / "info.json"
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def save_preview_image(self, item_id: str, image_data: bytes) -> bool:
+        try:
+            directory = self.map_dir(item_id)
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "preview.jpg").write_bytes(image_data)
+            return True
+        except OSError:
+            return False
+
+    def get_preview_path(self, item_id: str) -> Path:
+        return self.map_dir(item_id) / "preview.jpg"
+
+    def map_files(self, item_id: str) -> list[Path]:
+        directory = self.map_dir(item_id)
+        if not directory.exists():
+            return []
+        return sorted(directory.glob("*.upk")) + sorted(directory.glob("*.udk"))
+
+    def activate_map(self, item_id: str, slot: str) -> bool:
+        files = self.map_files(item_id)
+        if not files:
+            logger.error("No map file in %s", self.map_dir(item_id))
+            return False
+        if not self.slots.activate(slot, files[0]):
+            return False
+        info = self.load_map_info(item_id)
+        info["active_slot"] = slot
+        info["activated_at"] = datetime.now().isoformat()
+        self.save_map_info(item_id, info)
+        return True
+
+    def deactivate_map(self, item_id: str | None = None) -> int:
+        if item_id is None:
+            return self.slots.restore_all()
+        info = self.load_map_info(item_id)
+        slot = info.get("active_slot")
+        restored = 0
+        if slot and self.slots.restore(slot):
+            restored = 1
+        info.pop("active_slot", None)
+        self.save_map_info(item_id, info)
+        return restored
+
+    def deactivate_all(self) -> int:
+        restored = self.slots.restore_all()
+        for info in self.get_all_maps():
+            if info.pop("active_slot", None) is not None:
+                self.save_map_info(str(info.get("id")), info)
+        return restored
+
+    def active_slot_of(self, item_id: str) -> str | None:
+        slot = self.load_map_info(item_id).get("active_slot")
+        if slot and self.slots.is_customized(slot):
+            return slot
+        return None
+
+    def delete_map(self, item_id: str) -> bool:
+        directory = self.map_dir(item_id)
+        if not directory.exists():
+            return False
+        self.deactivate_map(item_id)
+        try:
+            shutil.rmtree(directory)
+            return True
+        except OSError:
+            return False
+
+    def get_all_maps(self) -> list[dict]:
+        maps = []
+        for directory in self.maps_dir.iterdir():
+            if directory.is_dir():
+                info = self.load_map_info(directory.name)
+                if info:
+                    info.setdefault("id", directory.name)
+                    maps.append(info)
+        return maps
+
+    def get_map_size(self, item_id: str) -> int:
+        directory = self.map_dir(item_id)
+        if not directory.exists():
+            return 0
+        return sum(file.stat().st_size for file in directory.rglob("*") if file.is_file())

@@ -1,0 +1,900 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import shutil
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import aiohttp
+from PySide6.QtCore import QLockFile, QObject, QThread, QTimer, Signal
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from config import APP_DATA, BACKUP_DIR, MAPS_DIR
+from modules import storage
+from i18n import DEFAULT_LANGUAGE, get_language, set_language, tr
+from modules.api.bakkesplugins import BakkesPluginsSource
+from modules.api.lethamyr import LethamyrSource
+from modules.download.manager import DownloadManager
+from modules.files.backup import SlotManager, MapFileManager, slot_display_name, suggest_slot
+from modules.files.game_paths import GamePathFinder
+from modules.files.preview_cache import PreviewCache
+from modules.process.monitor import ProcessMonitor
+from ui.animations import slide_in_dialog
+from ui.main_window import MainWindow
+from ui.widgets.map_details_dialog import MapDetailsDialog
+from ui.widgets.slot_dialog import SlotDialog
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[logging.FileHandler(APP_DATA / "app.log", encoding="utf-8"), logging.StreamHandler()],
+)
+logger = logging.getLogger(__name__)
+
+SETTINGS_FILE = APP_DATA / "settings.json"
+SORT_KEYS = ("popular", "new", "rating", "downloads")
+SORT_VALUES = ("trending", "new", "rating", "downloads")
+
+
+class AsyncWorker(QObject):
+    progress_signal = Signal(str, str, float)
+    transfer_signal = Signal(str, object)
+    downloads_changed = Signal(list)
+    error_signal = Signal(str, str)
+    success_signal = Signal(str)
+    maps_loaded_signal = Signal(list)
+    details_loaded_signal = Signal(str, object)
+
+    def __init__(self):
+        super().__init__()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self._pending: list = []
+
+    def run(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        queued, self._pending = self._pending, []
+        for coroutine in queued:
+            self.loop.create_task(coroutine)
+        try:
+            self.loop.run_forever()
+        finally:
+            self.loop.close()
+
+    def stop(self) -> None:
+        for coroutine in self._pending:
+            coroutine.close()
+        self._pending.clear()
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(self.loop.stop)
+
+    def submit(self, coroutine) -> None:
+        if self.loop is not None and self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        else:
+            self._pending.append(coroutine)
+
+
+class AppController(QObject):
+    def __init__(self, window: MainWindow, worker: AsyncWorker, thread: QThread):
+        super().__init__()
+        self.window = window
+        self.worker = worker
+        self.thread = thread
+        self.slots = SlotManager(None, BACKUP_DIR)
+        self.map_manager = MapFileManager(MAPS_DIR, self.slots)
+        self.download_manager = DownloadManager()
+        self.process_monitor = ProcessMonitor()
+        self.preview_cache = PreviewCache(APP_DATA / "previews")
+        self.game_path: Path | None = None
+        self._catalog: list[dict] = []
+        self._catalog_loaded = False
+        self._last_publish = 0.0
+        self._published_once = False
+        self._query = ""
+        self._sort_by = "trending"
+        self._pending_query = ""
+        self._last_direct_info: dict | None = None
+        self._last_direct_dir: Path | None = None
+        self._details_dialog: MapDetailsDialog | None = None
+
+        self.window.workshop_tab.set_preview_lookup(
+            lambda item: self.preview_cache.display_path(item.get("preview_url") or "")
+        )
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(500)
+        self._search_timer.timeout.connect(self._on_timer_search)
+
+        self._connect_signals()
+        self._initialize()
+
+    def _connect_signals(self) -> None:
+        self.worker.progress_signal.connect(self._on_download_progress)
+        self.worker.error_signal.connect(self._on_error)
+        self.worker.success_signal.connect(self._on_download_success)
+        self.worker.maps_loaded_signal.connect(self._on_maps_loaded)
+        self.worker.details_loaded_signal.connect(self._on_details_loaded)
+        self.window.workshop_tab.download_requested.connect(self._on_download_requested)
+        self.window.workshop_tab.details_requested.connect(self._on_details_requested)
+        self.window.topbar.search_changed.connect(self._on_search_changed)
+        self.window.topbar.sort_changed.connect(self._on_sort_changed)
+        self.window.topbar.play_requested.connect(self._on_play_requested)
+        self.window.library_tab.activate_requested.connect(self._on_activate_requested)
+        self.window.library_tab.delete_requested.connect(self._on_delete_requested)
+        self.window.library_tab.restore_requested.connect(self._on_restore_requested)
+        self.window.library_tab.import_requested.connect(self._on_import_requested)
+        self.window.settings_tab.saved.connect(self._on_settings_saved)
+        self.window.downloads_bar.cancel_requested.connect(self._on_download_cancelled)
+        self.window.downloads_bar.clear_requested.connect(self._on_downloads_cleared)
+        self.worker.transfer_signal.connect(self._on_download_transfer)
+
+    def _initialize(self) -> None:
+        found = GamePathFinder.find_epic_games_path()
+        if found:
+            self._set_game_root(found)
+            self.window.settings_tab.set_game_path(str(found))
+            logger.info("Game path found: %s", found)
+            self._persist_setting("game_path", str(found))
+
+        self.map_manager.rebuild_index()
+        self._refresh_library()
+        self._refresh_protection_status()
+        if self.game_path and self.process_monitor.is_rocket_league_running():
+            if self.slots.customized_slots():
+                self._start_process_monitoring()
+                self._watch_game_process()
+        self._run_search()
+
+    @staticmethod
+    def _persist_setting(key: str, value) -> None:
+        settings = storage.load_settings(SETTINGS_FILE)
+        if settings.get(key) == value:
+            return
+        settings[key] = value
+        storage.save_settings(SETTINGS_FILE, settings)
+
+    def _set_game_root(self, path: Path | None) -> None:
+        self.game_path = path
+        self.slots.game_root = path
+
+    def _refresh_protection_status(self) -> None:
+        running = self.process_monitor.is_rocket_league_running()
+        self.window.topbar.set_play_state(running)
+        custom = self.slots.customized_slots()
+        if not custom:
+            self.window.topbar.set_status(tr("status.original"), "success")
+        elif len(custom) == 1:
+            self.window.topbar.set_status(tr("status.custom"), "warning")
+        else:
+            self.window.topbar.set_status(tr("status.custom_count", count=len(custom)), "warning")
+
+    def _on_maps_loaded(self, maps: list) -> None:
+        self.window.workshop_tab.set_maps(maps)
+
+    def _run_search(self, query: str = "", sort_by: str = "trending", force_reload: bool = False) -> None:
+        self._query = query
+        self._sort_by = sort_by
+        self.window.workshop_tab.set_loading(True)
+
+        if self._catalog_loaded and not force_reload:
+            self._apply_filter()
+            if query and len(self._filtered()) < 5:
+                self._remote_search(query)
+            return
+
+        self._reload_catalog(query, sort_by)
+
+    def _remote_search(self, query: str) -> None:
+        async def run() -> None:
+            try:
+                async with BakkesPluginsSource() as source:
+                    extra = await source.search_maps(query=query, limit=30)
+            except Exception as exc:
+                logger.warning("Remote search failed: %s", exc)
+                return
+            if not extra:
+                return
+            known = {str(item.get("id")) for item in self._catalog}
+            added = [item for item in extra if str(item.get("id")) not in known]
+            if not added:
+                return
+            self._catalog.extend(added)
+            self.worker.maps_loaded_signal.emit(list(self._filtered()))
+
+        self.worker.submit(run())
+
+    def _reload_catalog(self, query: str, sort_by: str) -> None:
+        self._published_once = False
+        state: dict[str, list[dict]] = {"bakkes": [], "leth": []}
+
+        def publish(force: bool = False) -> None:
+            if not force and self._published_once:
+                return
+            now = time.monotonic()
+            if not force and now - self._last_publish < 1.0:
+                return
+            self._published_once = True
+            merged: list[dict] = []
+            seen: set[str] = set()
+            for bucket in (state["bakkes"], state["leth"]):
+                for item in bucket:
+                    key = self._normalize_name(item.get("name") or "")
+                    if not key or key in seen:
+                        continue
+                    seen.add(key)
+                    entry = dict(item)
+                    entry["uid"] = f"{entry.get('source')}-{entry.get('id')}"
+                    merged.append(entry)
+            if not merged:
+                return
+            self._last_publish = now
+            self._catalog = merged
+            self._catalog_loaded = True
+            self.worker.maps_loaded_signal.emit(list(self._filtered()))
+
+        async def load() -> None:
+            async def bakkes() -> None:
+                try:
+                    async with BakkesPluginsSource() as source:
+                        state["bakkes"] = await source.fetch_catalog(
+                            limit=600, progress_callback=lambda items: _publish_bucket("bakkes", items)
+                        )
+                except Exception as exc:
+                    logger.warning("bakkesplugins catalog failed: %s", exc)
+                publish()
+
+            async def lethamyr() -> None:
+                try:
+                    async with LethamyrSource() as source:
+                        state["leth"] = await source.fetch_catalog(
+                            limit=400, progress_callback=lambda items: _publish_bucket("leth", items)
+                        )
+                except Exception as exc:
+                    logger.warning("lethamyr catalog failed: %s", exc)
+                publish()
+
+            def _publish_bucket(name: str, items: list[dict]) -> None:
+                state[name] = items
+                publish()
+
+            await asyncio.gather(bakkes(), lethamyr())
+            publish(force=True)
+
+            urls = [str(item.get("preview_url") or "") for item in self._catalog]
+            missing = any(url and not self.preview_cache.thumb_path(url).exists() for url in urls)
+            if missing:
+                await self.preview_cache.warm(urls)
+                self.worker.maps_loaded_signal.emit(list(self._filtered()))
+
+        self.worker.submit(load())
+
+    def _filtered(self) -> list[dict]:
+        query = self._normalize_name(self._query)
+        items = self._catalog if not query else [
+            item
+            for item in self._catalog
+            if query in self._normalize_name(str(item.get("name") or ""))
+            or query in self._normalize_name(str(item.get("author") or ""))
+        ]
+        return self._sorted(items)
+
+    def _sorted(self, items: list[dict]) -> list[dict]:
+        if self._sort_by == "rating":
+            return sorted(items, key=lambda item: float(item.get("rating") or 0), reverse=True)
+        if self._sort_by == "downloads":
+            return sorted(
+                items, key=lambda item: int(item.get("subscriptions") or 0), reverse=True
+            )
+        if self._sort_by == "new":
+            return list(items)
+        return sorted(
+            items,
+            key=lambda item: (
+                float(item.get("rating") or 0),
+                int(item.get("subscriptions") or 0),
+            ),
+            reverse=True,
+        )
+
+    def _apply_filter(self) -> None:
+        self.window.workshop_tab.set_maps(self._filtered())
+
+    @staticmethod
+    def _normalize_name(value: str) -> str:
+        return re.sub(r"[^\w]+", "", (value or "").lower())
+
+    def _on_search_changed(self, text: str) -> None:
+        self._pending_query = text
+        self._search_timer.start()
+
+    def _on_timer_search(self) -> None:
+        self._run_search(self._pending_query, self._sort_by)
+
+    def _on_sort_changed(self, sort_text: str) -> None:
+        index = self.window.topbar.sort_combo.currentIndex()
+        sort_by = SORT_VALUES[index] if 0 <= index < len(SORT_VALUES) else "trending"
+        self._run_search(self._query, sort_by)
+
+    def _on_download_requested(self, uid: str, name: str) -> None:
+        uid = str(uid)
+        map_data = self.window.workshop_tab.get_map(uid) or {}
+        item_id = str(map_data.get("id") or uid)
+        if self.download_manager.is_downloading(uid):
+            return
+        if not self.download_manager.add_download(uid, name):
+            return
+        self.download_manager.set_active(uid)
+        self.window.workshop_tab.update_download_state(uid, 0, "queued")
+        self._last_direct_info = None
+        self._last_direct_dir = None
+
+        self._refresh_downloads_bar()
+
+        async def download() -> None:
+            def progress(value: float, status: str, downloaded: int = 0, total: int = 0) -> None:
+                self.worker.progress_signal.emit(uid, status, value)
+                if downloaded or total:
+                    self.worker.transfer_signal.emit(
+                        uid,
+                        {"downloaded": downloaded, "total": total, "progress": value},
+                    )
+
+            def cancelled() -> bool:
+                return self.download_manager.is_cancelled(uid)
+
+            logger.info("Download started: %s (%s)", name, item_id)
+            self.worker.progress_signal.emit(uid, "preparing", 0.0)
+            files = None
+            try:
+                files, _ = await self._download_direct(map_data, item_id, name, progress, cancelled)
+            except Exception as exc:
+                logger.warning("Direct download failed: %s", exc)
+
+            if files is None and not cancelled():
+                try:
+                    files, _ = await self._download_by_name(name, progress, cancelled)
+                except Exception as exc:
+                    logger.warning("Name-match download failed: %s", exc)
+
+            self.download_manager.set_inactive(uid)
+
+            if cancelled():
+                self.download_manager.update_progress(uid, 0.0, "cancelled")
+                self.worker.progress_signal.emit(uid, "cancelled", 0.0)
+                return
+
+            if files is None:
+                self.download_manager.update_progress(uid, 0.0, "error")
+                self.window.workshop_tab.update_download_state(uid, 0, "error")
+                self.worker.error_signal.emit(
+                    uid, tr("error.not_found_anywhere", name=name)
+                )
+                return
+
+            await self._save_downloaded_map(item_id, map_data, name)
+            self.worker.success_signal.emit(uid)
+
+        self.worker.submit(download())
+
+    async def _download_direct(self, map_data: dict, item_id: str, name: str, progress, cancelled):
+        source = str(map_data.get("source") or "")
+        if source == "bakkesplugins":
+            async with BakkesPluginsSource() as client:
+                info = await client.get_map_info(item_id)
+                if not info or not info.get("versions"):
+                    return None, tr("error.download_failed", name=name)
+                latest = client.latest_version(info)
+                if not latest:
+                    return None, tr("error.download_failed", name=name)
+                files = await client.download_map_zip(
+                    latest["download_url"], MAPS_DIR / item_id, progress, cancelled
+                )
+                self._last_direct_info = info
+                return files, ""
+        if source == "lethamyr":
+            async with LethamyrSource() as client:
+                files = await client.download_map(
+                    f"https://lethamyr.com/maps/{item_id}/download",
+                    MAPS_DIR / item_id,
+                    progress,
+                    cancelled,
+                )
+                try:
+                    self._last_direct_info = await client.get_map_info(item_id)
+                except Exception:
+                    self._last_direct_info = None
+                return files, ""
+        return None, ""
+
+    async def _download_by_name(self, name: str, progress, cancelled):
+        for source_class in (BakkesPluginsSource, LethamyrSource):
+            if cancelled():
+                return None, ""
+            try:
+                async with source_class() as client:
+                    found = await client.find_map_by_name(name)
+                    if not found:
+                        continue
+                    found_id = str(found["id"])
+                    if isinstance(client, BakkesPluginsSource):
+                        info = await client.get_map_info(found_id)
+                        if not info or not info.get("versions"):
+                            continue
+                        latest = client.latest_version(info)
+                        if not latest:
+                            continue
+                        files = await client.download_map_zip(
+                            latest["download_url"], MAPS_DIR / found_id, progress, cancelled
+                        )
+                        self._last_direct_info = info
+                    else:
+                        files = await client.download_map(
+                            f"https://lethamyr.com/maps/{found_id}/download",
+                            MAPS_DIR / found_id,
+                            progress,
+                            cancelled,
+                        )
+                        try:
+                            self._last_direct_info = await client.get_map_info(found_id)
+                        except Exception:
+                            self._last_direct_info = None
+                    if files:
+                        self._last_direct_dir = MAPS_DIR / found_id
+                        return files, ""
+            except Exception as exc:
+                logger.warning("Name match via %s failed: %s", source_class.__name__, exc)
+        return None, ""
+
+    async def _save_downloaded_map(self, item_id: str, map_data: dict, name: str) -> None:
+        direct_dir = self._last_direct_dir
+        map_dir = direct_dir if direct_dir and direct_dir.exists() else MAPS_DIR / item_id
+        map_dir.mkdir(parents=True, exist_ok=True)
+
+        info = dict(self._last_direct_info or {})
+        info.update(
+            {
+                "id": map_dir.name,
+                "name": info.get("name") or name,
+                "author": info.get("author") or map_data.get("author") or "Unknown",
+                "downloaded_at": datetime.now().isoformat(),
+            }
+        )
+        preview_url = str(info.get("preview_url") or map_data.get("preview_url") or "")
+        if preview_url:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    cached = await self.preview_cache.fetch(session, preview_url)
+                if cached is not None:
+                    shutil.copy2(cached, map_dir / "preview.jpg")
+            except Exception as exc:
+                logger.debug("Preview copy failed: %s", exc)
+        self.map_manager.save_map_info(map_dir.name, info)
+        self._last_direct_info = None
+        self._last_direct_dir = None
+
+    def _on_details_requested(self, uid: str) -> None:
+        map_data = self.window.workshop_tab.get_map(uid) or {}
+        item_id = str(map_data.get("id") or uid)
+        preview_path = None
+        preview_url = str(map_data.get("preview_url") or "")
+        if preview_url:
+            preview_path = self.preview_cache.local_path(preview_url)
+
+        dialog = MapDetailsDialog(map_data, preview_path, self.window)
+        dialog.download_requested.connect(self._on_download_requested)
+        dialog.show()
+        slide_in_dialog(dialog)
+        self._details_dialog = dialog
+
+        async def load_details() -> None:
+            details = await self._fetch_details(map_data, item_id)
+            if details is None:
+                details = {
+                    "id": item_id,
+                    "name": map_data.get("name"),
+                    "author": map_data.get("author"),
+                    "rating": float(map_data.get("rating") or 0),
+                    "subscriptions": int(map_data.get("subscriptions") or 0),
+                }
+            gallery: list[Path] = []
+            if preview_path is not None:
+                gallery.append(preview_path)
+            if details.get("preview_url"):
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        cached = await self.preview_cache.fetch(session, str(details["preview_url"]))
+                    if cached is not None and cached not in gallery:
+                        gallery.append(cached)
+                except Exception as exc:
+                    logger.debug("Details preview fetch failed: %s", exc)
+            details["gallery_paths"] = gallery
+            self.worker.details_loaded_signal.emit(item_id, details)
+
+        self.worker.submit(load_details())
+
+    async def _fetch_details(self, map_data: dict, item_id: str) -> dict | None:
+        source = str(map_data.get("source") or "bakkesplugins")
+        card_rating = float(map_data.get("rating") or 0)
+        card_subs = int(map_data.get("subscriptions") or 0)
+        try:
+            if source == "bakkesplugins":
+                async with BakkesPluginsSource() as client:
+                    info = await client.get_map_info(item_id)
+                    if not info:
+                        return None
+                    latest = client.latest_version(info) or {}
+                    return {
+                        "id": item_id,
+                        "name": info.get("name"),
+                        "author": info.get("author"),
+                        "author_url": "",
+                        "rating": card_rating,
+                        "ratings_count": 0,
+                        "preview_url": info.get("preview_url") or map_data.get("preview_url") or "",
+                        "file_size": latest.get("file_size", ""),
+                        "posted": info.get("created", ""),
+                        "updated": latest.get("release_date") or info.get("updated", ""),
+                        "subscribers": card_subs,
+                        "favorites": 0,
+                        "visitors": 0,
+                        "tags": [],
+                        "description_html": self._escape_description(info.get("description")),
+                        "url": info.get("url"),
+                    }
+            if source == "lethamyr":
+                async with LethamyrSource() as client:
+                    info = await client.get_map_info(item_id)
+                    if not info:
+                        return None
+                    description = self._escape_description(info.get("description"))
+                    settings = self._escape_description(info.get("recommended_settings"))
+                    if settings:
+                        description += f"<br><br><b>Recommended settings:</b> {settings}"
+                    return {
+                        "id": item_id,
+                        "name": info.get("name"),
+                        "author": info.get("author"),
+                        "author_url": "",
+                        "rating": card_rating,
+                        "ratings_count": 0,
+                        "preview_url": (info.get("preview_url") or "").strip()
+                        or str(map_data.get("preview_url") or ""),
+                        "file_size": "",
+                        "posted": "",
+                        "updated": "",
+                        "subscribers": card_subs,
+                        "favorites": 0,
+                        "visitors": int(map_data.get("views") or 0),
+                        "tags": [],
+                        "description_html": description,
+                        "url": info.get("url"),
+                    }
+            return None
+        except Exception as exc:
+            logger.warning("Details fetch failed: %s", exc)
+            return None
+
+    @staticmethod
+    def _escape_description(value: str | None) -> str:
+        import html as html_module
+
+        return html_module.escape(value or "").replace("\n", "<br>")
+
+    def _on_details_loaded(self, item_id: str, details: dict) -> None:
+        dialog = self._details_dialog
+        if dialog is None or str(details.get("id") or item_id) != str(item_id):
+            return
+        dialog.populate(details)
+        gallery = details.get("gallery_paths") or []
+        if gallery:
+            dialog.set_gallery(gallery)
+
+    def _on_play_requested(self) -> None:
+        if self.process_monitor.is_rocket_league_running():
+            QMessageBox.information(
+                self.window, tr("game.already_running.title"), tr("game.already_running.text")
+            )
+            self.window.topbar.set_play_state(True)
+            return
+        if not self.game_path:
+            QMessageBox.warning(self.window, tr("error.title"), tr("error.path_not_set"))
+            return
+        ok, message = GamePathFinder.launch_game(self.game_path)
+        if not ok:
+            QMessageBox.critical(self.window, tr("error.launch"), message)
+            return
+        logger.info("Game launched: %s", message)
+        self.window.topbar.set_play_state(True)
+        self._start_process_monitoring()
+        self._watch_game_process()
+
+    def _watch_game_process(self) -> None:
+        def check() -> None:
+            running = self.process_monitor.is_rocket_league_running()
+            self.window.topbar.set_play_state(running)
+            if not running:
+                if self.slots.customized_slots():
+                    restored = self.map_manager.deactivate_all()
+                    if restored:
+                        logger.info("Game closed, %s original slot(s) restored", restored)
+                self.window.topbar.set_status(tr("status.original"), "success")
+                self._refresh_library()
+                return
+            QTimer.singleShot(2000, check)
+
+        QTimer.singleShot(2000, check)
+
+    def _on_activate_requested(self, item_id: str) -> None:
+        if not self.game_path:
+            QMessageBox.warning(self.window, tr("error.title"), tr("error.no_game_path"))
+            return
+
+        available = self.slots.available_slots()
+        if not available:
+            QMessageBox.warning(self.window, tr("error.title"), tr("slots.none"))
+            return
+
+        info = self.map_manager.load_map_info(item_id)
+        map_name = str(info.get("name") or item_id)
+        files = self.map_manager.map_files(item_id)
+        if not files:
+            QMessageBox.critical(self.window, tr("error.title"), tr("error.activate_failed"))
+            return
+
+        states: dict[str, str] = {}
+        for slot in available:
+            if not self.slots.is_customized(slot):
+                continue
+            owner = self._map_name_for_slot(slot)
+            states[slot] = owner or slot_display_name(slot)
+
+        suggested = suggest_slot(map_name + " " + files[0].stem, available)
+        dialog = SlotDialog(map_name, available, states, suggested, self.window)
+
+        def install(slot: str) -> None:
+            if self.process_monitor.is_rocket_league_running():
+                answer = QMessageBox.question(
+                    self.window,
+                    tr("game.running.title"),
+                    tr("game.running.text"),
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    return
+            if self.map_manager.activate_map(item_id, slot):
+                logger.info("Map %s installed into %s", item_id, slot)
+                self._refresh_library()
+                self._refresh_protection_status()
+                self._start_process_monitoring()
+                QMessageBox.information(
+                    self.window,
+                    tr("download.success.title"),
+                    tr("slots.success", name=map_name, slot=slot_display_name(slot)),
+                )
+                return
+            QMessageBox.critical(self.window, tr("error.title"), tr("error.activate_failed"))
+
+        dialog.slot_selected.connect(install)
+        dialog.exec()
+
+    def _map_name_for_slot(self, slot: str) -> str | None:
+        for info in self.map_manager.get_all_maps():
+            if self.map_manager.load_map_info(str(info.get("id"))).get("active_slot") == slot:
+                if self.slots.is_customized(slot):
+                    return str(info.get("name") or info.get("id"))
+        return None
+
+    def _on_delete_requested(self, item_id: str) -> None:
+        if self.map_manager.delete_map(item_id):
+            self._refresh_library()
+            return
+        QMessageBox.critical(self.window, tr("error.title"), tr("error.delete_failed"))
+
+    def _on_restore_requested(self) -> None:
+        if not self.game_path:
+            QMessageBox.warning(self.window, tr("error.title"), tr("error.no_game_path"))
+            return
+        restored = self.map_manager.deactivate_all()
+        if restored:
+            logger.info("Restored %s slot(s) manually", restored)
+            self._refresh_protection_status()
+            self._refresh_library()
+            return
+        QMessageBox.warning(self.window, tr("error.title"), tr("library.restore.failed"))
+
+    def _on_import_requested(self, file_path: str) -> None:
+        source = Path(file_path)
+        if not source.exists() or source.suffix.lower() not in {".upk", ".udk"}:
+            QMessageBox.warning(self.window, tr("error.title"), tr("error.import_type"))
+            return
+        item_id = f"local_{int(datetime.now().timestamp())}"
+        target_dir = MAPS_DIR / item_id
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target_dir / source.name)
+        except OSError as exc:
+            QMessageBox.critical(self.window, tr("error.title"), tr("error.import_failed", error=exc))
+            return
+        for suffix in (".jpg", ".jpeg", ".png"):
+            candidate = source.with_suffix(suffix)
+            if candidate.exists():
+                try:
+                    shutil.copy2(candidate, target_dir / "preview.jpg")
+                except OSError:
+                    pass
+                break
+        self.map_manager.save_map_info(
+            item_id,
+            {
+                "id": item_id,
+                "name": source.stem,
+                "author": "Local file",
+                "source": str(source),
+                "imported_at": datetime.now().isoformat(),
+            },
+        )
+        self._refresh_library()
+
+    def _on_settings_saved(self) -> None:
+        path_text = self.window.settings_tab.get_game_path()
+        if path_text and GamePathFinder.validate_game_path(path_text):
+            self._set_game_root(Path(path_text))
+            self._refresh_protection_status()
+        if self.window.settings_tab.get_language() != get_language():
+            self.window.settings_tab.set_language(get_language())
+
+    def _start_process_monitoring(self) -> None:
+        async def monitor() -> None:
+            logger.info("Waiting for RocketLeague.exe to close")
+            exited = await self.process_monitor.wait_for_process_exit()
+            if not exited:
+                logger.info("Game was not running, nothing to restore")
+                return
+            logger.info("Game closed, restoring original map files")
+            restored = self.map_manager.deactivate_all()
+            if restored:
+                logger.info("%s slot(s) restored automatically", restored)
+            else:
+                logger.warning("Could not restore the original files automatically")
+
+        self.worker.submit(monitor())
+
+    def restore_on_shutdown(self) -> None:
+        if not self.game_path:
+            return
+        if not self.slots.customized_slots():
+            return
+        restored = self.map_manager.deactivate_all()
+        if restored:
+            logger.info("%s slot(s) restored on application exit", restored)
+        else:
+            logger.warning("Could not restore the original files on exit")
+
+    def _refresh_library(self) -> None:
+        maps = []
+        for info in self.map_manager.get_all_maps():
+            entry = dict(info)
+            slot = self.map_manager.active_slot_of(str(entry.get("id")))
+            if slot:
+                entry["active_slot"] = slot
+            else:
+                entry.pop("active_slot", None)
+            maps.append(entry)
+        self.window.library_tab.set_maps(maps, MAPS_DIR)
+
+    def _refresh_downloads_bar(self) -> None:
+        self.window.downloads_bar.update_downloads(self.download_manager.get_all_downloads())
+
+    def _on_download_progress(self, item_id: str, status: str, progress: float) -> None:
+        self.download_manager.update_progress(item_id, progress, status)
+        self.window.workshop_tab.update_download_state(item_id, progress, status)
+        self._refresh_downloads_bar()
+
+    def _on_download_transfer(self, item_id: str, payload: dict) -> None:
+        self.download_manager.update_transfer(
+            item_id,
+            int(payload.get("downloaded") or 0),
+            int(payload.get("total") or 0),
+            payload.get("progress"),
+        )
+        self._refresh_downloads_bar()
+
+    def _on_download_cancelled(self, item_id: str) -> None:
+        record = self.download_manager.get_download(item_id)
+        if record is None:
+            return
+        status = str(record.get("status") or "")
+        if status in ("completed", "cancelled", "error"):
+            self.download_manager.remove_download(item_id)
+            self.window.workshop_tab.update_download_state(item_id, 0, "restored")
+        else:
+            self.download_manager.cancel(item_id)
+            self.window.workshop_tab.update_download_state(item_id, 0, "restored")
+        self._refresh_downloads_bar()
+
+    def _on_downloads_cleared(self) -> None:
+        self.download_manager.clear_finished()
+        self._refresh_downloads_bar()
+
+    def _on_download_success(self, item_id: str) -> None:
+        self.download_manager.update_progress(item_id, 100.0, "completed")
+        self.window.workshop_tab.update_download_state(item_id, 100, "completed")
+        self._refresh_downloads_bar()
+        self._refresh_library()
+
+    def _on_error(self, error_type: str, message: str) -> None:
+        QMessageBox.critical(self.window, tr("error.title"), message)
+
+
+def restart_application() -> None:
+    import os
+
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+def load_settings() -> dict:
+    return storage.load_settings(SETTINGS_FILE)
+
+
+def save_language(code: str) -> None:
+    settings = load_settings()
+    settings["language"] = code
+    if not storage.save_settings(SETTINGS_FILE, settings):
+        logger.warning("Could not persist language: %s", code)
+
+
+def main() -> None:
+    for action in storage.migrate(APP_DATA, SETTINGS_FILE):
+        logger.info("Storage migration: %s", action)
+
+    settings = load_settings()
+    set_language(str(settings.get("language") or DEFAULT_LANGUAGE))
+
+    app = QApplication(sys.argv)
+
+    lock = QLockFile(str(APP_DATA / "instance.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(200):
+        QMessageBox.information(None, tr("app.title"), tr("error.already_running"))
+        return
+
+    thread = QThread()
+    worker = AsyncWorker()
+    worker.moveToThread(thread)
+    thread.started.connect(worker.run)
+    thread.start()
+
+    window = MainWindow(settings=settings)
+    controller = AppController(window, worker, thread)
+
+    def apply_language() -> None:
+        chosen = window.settings_tab.get_language()
+        if chosen == get_language():
+            return
+        save_language(chosen)
+        QMessageBox.information(
+            window, tr("language.changed.title"), tr("language.changed.text")
+        )
+        controller.restore_on_shutdown()
+        restart_application()
+
+    window.settings_tab.saved.connect(apply_language)
+
+    window.show()
+    app.aboutToQuit.connect(controller.restore_on_shutdown)
+    app.aboutToQuit.connect(worker.stop)
+    exit_code = app.exec()
+    thread.quit()
+    thread.wait(3000)
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

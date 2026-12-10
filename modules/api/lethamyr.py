@@ -1,0 +1,358 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import zipfile
+from io import BytesIO
+from pathlib import Path
+from urllib.parse import quote, urljoin
+
+import aiohttp
+from bs4 import BeautifulSoup
+
+logger = logging.getLogger(__name__)
+
+SITE = "https://lethamyr.com"
+MAP_ID_RE = re.compile(r"/maps/(\d+)")
+
+_INFO_CACHE: dict[str, tuple[float, dict]] = {}
+_CACHE_TTL = 3600.0
+
+
+class LethamyrSource:
+    def __init__(self):
+        self._session: aiohttp.ClientSession | None = None
+
+    async def __aenter__(self) -> "LethamyrSource":
+        self._session = aiohttp.ClientSession(
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
+                )
+            }
+        )
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        if self._session:
+            await self._session.close()
+            self._session = None
+
+    async def _get_text(self, url: str, attempts: int = 3) -> str | None:
+        if self._session is None:
+            raise RuntimeError("LethamyrSource must be used as an async context manager")
+        for delay in (0, 2, 5)[:attempts]:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                async with self._session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=30)
+                ) as response:
+                    if response.status == 200:
+                        return await response.text()
+                    if response.status != 429:
+                        logger.warning("lethamyr.com HTTP %s for %s", response.status, url)
+                        return None
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                logger.warning("lethamyr.com request failed: %s", exc)
+                return None
+        return None
+
+    async def fetch_catalog(
+        self, limit: int = 600, max_pages: int = 20, progress_callback=None
+    ) -> list[dict]:
+        results: list[dict] = []
+        seen: set[str] = set()
+        for page in range(1, max_pages + 1):
+            batch = await self.search_maps(page=page, limit=16)
+            fresh = [item for item in batch if item["id"] not in seen]
+            if not fresh:
+                break
+            for item in fresh:
+                seen.add(item["id"])
+                results.append(item)
+            if progress_callback:
+                progress_callback(list(results))
+            if len(results) >= limit:
+                break
+        return results[:limit]
+
+    async def search_maps(self, query: str = "", page: int = 1, limit: int = 60) -> list[dict]:
+        url = f"{SITE}/maps"
+        params: list[str] = []
+        if page > 1:
+            params.append(f"page={page}")
+        if query:
+            params.append("filter=" + quote(query.replace(" ", "+")))
+        if params:
+            url += "?" + "&".join(params)
+
+        html = await self._get_text(url)
+        if not html:
+            return []
+
+        soup = BeautifulSoup(html, "html.parser")
+        results: list[dict] = []
+
+        if page == 1:
+            featured = self._parse_featured(soup)
+            if featured is not None:
+                results.append(featured)
+
+        seen: set[str] = {result["id"] for result in results}
+
+        for card in soup.select('a[href^="/maps/"]'):
+            match = MAP_ID_RE.search(card.get("href") or "")
+            if not match:
+                continue
+            map_id = match.group(1)
+            if map_id in seen:
+                continue
+            seen.add(map_id)
+
+            title_node = card.find("h1")
+            if title_node is None:
+                continue
+            title = title_node.get_text(strip=True)
+            if not title:
+                continue
+
+            description = ""
+            desc_node = card.find("h2")
+            if desc_node is not None:
+                description = desc_node.get_text(strip=True)
+
+            tag = ""
+            tag_node = card.find("p")
+            if tag_node is not None:
+                tag = tag_node.get_text(strip=True)
+
+            image = card.find("img", src=re.compile(r"/storage/"))
+            preview = urljoin(SITE, image["src"]) if image is not None else ""
+
+            results.append(
+                {
+                    "id": map_id,
+                    "name": title,
+                    "author": "Leth",
+                    "preview_url": preview,
+                    "rating": 0.0,
+                    "subscriptions": 0,
+                    "description": description,
+                    "tag": tag,
+                    "source": "lethamyr",
+                    "url": f"{SITE}/maps/{map_id}",
+                }
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+    @staticmethod
+    def _parse_featured(soup: BeautifulSoup) -> dict | None:
+        for link in soup.select('a[href^="/maps/"][alt]'):
+            match = MAP_ID_RE.search(link.get("href") or "")
+            alt = (link.get("alt") or "").strip()
+            if not (match and alt.lower().startswith("view ")):
+                continue
+            title = alt[5:].strip()
+            if not title:
+                continue
+
+            preview = ""
+            node = link
+            for _ in range(4):
+                node = node.parent
+                if node is None or not getattr(node, "get", None):
+                    break
+                style = node.get("style") or ""
+                found = re.search(r"background-image:\s*url\(([^)]+)\)", style)
+                if found and not preview:
+                    preview = urljoin(SITE, found.group(1).strip("'\" "))
+
+            description = ""
+            views = 0
+            downloads = 0
+            section = link.find_parent("div")
+            if section is not None:
+                paragraph = section.find("p")
+                if paragraph is not None:
+                    description = paragraph.get_text(strip=True)
+                section_text = section.get_text(" ", strip=True)
+                views = LethamyrSource._to_int(re.search(r"([\d,.]+)\s*Views", section_text))
+                downloads = LethamyrSource._to_int(
+                    re.search(r"([\d,.]+)\s*Downloads", section_text)
+                )
+
+            return {
+                "id": match.group(1),
+                "name": title,
+                "author": "Leth",
+                "preview_url": preview,
+                "rating": 0.0,
+                "subscriptions": downloads,
+                "views": views,
+                "description": description,
+                "tag": "",
+                "source": "lethamyr",
+                "url": f"{SITE}/maps/{match.group(1)}",
+            }
+        return None
+
+    @staticmethod
+    def _to_int(match) -> int:
+        if not match:
+            return 0
+        digits = re.sub(r"[^\d]", "", match.group(1))
+        return int(digits) if digits else 0
+
+    async def get_map_info(self, map_id: str) -> dict | None:
+        cached = _INFO_CACHE.get(str(map_id))
+        if cached is not None and time.monotonic() - cached[0] < _CACHE_TTL:
+            return cached[1]
+
+        html = await self._get_text(f"{SITE}/maps/{map_id}", attempts=2)
+        if not html:
+            return None
+        soup = BeautifulSoup(html, "html.parser")
+        title_node = soup.find("h1")
+        if title_node is None:
+            return None
+
+        headings = [heading.get_text(strip=True) for heading in soup.find_all("h2")]
+        subtitle = headings[0] if headings else ""
+
+        about = ""
+        settings = ""
+        section = None
+        for node in soup.find_all(["h2", "p"]):
+            text = node.get_text(strip=True)
+            if node.name == "h2":
+                lower = text.lower()
+                if "about" in lower:
+                    section = "about"
+                elif "settings" in lower:
+                    section = "settings"
+                continue
+            if section == "about" and not about:
+                about = text
+            elif section == "settings" and not settings:
+                settings = text
+
+        info: dict = {
+            "id": str(map_id),
+            "name": title_node.get_text(strip=True),
+            "author": "Leth",
+            "preview_url": "",
+            "description": subtitle + ("\n\n" + about if about else ""),
+            "recommended_settings": settings,
+            "download_url": f"{SITE}/maps/{map_id}/download",
+            "url": f"{SITE}/maps/{map_id}",
+            "source": "lethamyr",
+        }
+
+        for page in range(1, 15):
+            cards = await self.search_maps(page=page)
+            if not cards:
+                break
+            for card in cards:
+                if card["id"] == str(map_id):
+                    info["preview_url"] = card["preview_url"]
+                    break
+            if info["preview_url"]:
+                break
+        _INFO_CACHE[str(map_id)] = (time.monotonic(), info)
+        return info
+
+    async def find_map_by_name(self, name: str) -> dict | None:
+        if not name:
+            return None
+        normalized = self._normalize(name)
+        if not normalized:
+            return None
+        for page in range(1, 15):
+            cards = await self.search_maps(page=page)
+            if not cards:
+                break
+            for card in cards:
+                if self._normalize(card["name"]) == normalized:
+                    return card
+        for page in range(1, 15):
+            cards = await self.search_maps(page=page)
+            if not cards:
+                break
+            for card in cards:
+                other = self._normalize(card["name"])
+                if other and (normalized in other or other in normalized):
+                    return card
+        return None
+
+    @staticmethod
+    def _normalize(value: str) -> str:
+        return re.sub(r"[^\w]+", "", value.lower())
+
+    async def download_map(
+        self, download_url: str, output_dir: Path, progress_callback=None, cancel_check=None
+    ) -> list[Path] | None:
+        if self._session is None:
+            raise RuntimeError("LethamyrSource must be used as an async context manager")
+        if not download_url.startswith(SITE):
+            logger.warning("Blocked non-lethamyr download url: %s", download_url)
+            return None
+
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        payload = BytesIO()
+        try:
+            async with self._session.get(
+                download_url, timeout=aiohttp.ClientTimeout(total=600)
+            ) as response:
+                if response.status != 200:
+                    logger.warning("lethamyr.com download HTTP %s", response.status)
+                    return None
+                total = int(response.headers.get("content-length", 0))
+                downloaded = 0
+                last_report = 0.0
+                async for chunk in response.content.iter_chunked(65536):
+                    if cancel_check is not None and cancel_check():
+                        return None
+                    payload.write(chunk)
+                    downloaded += len(chunk)
+                    now = asyncio.get_event_loop().time()
+                    if progress_callback and total and now - last_report >= 0.2:
+                        last_report = now
+                        progress_callback(
+                            downloaded / total * 95.0, "downloading", downloaded, total
+                        )
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            logger.warning("lethamyr.com download failed: %s", exc)
+            return None
+
+        if progress_callback:
+            progress_callback(96.0, "extracting", 0, 0)
+        try:
+            await asyncio.to_thread(self._extract, payload, output_dir)
+        except (zipfile.BadZipFile, OSError):
+            logger.warning("lethamyr.com: downloaded file is not a valid zip")
+            return None
+
+        entries = list(output_dir.iterdir())
+        if len(entries) == 1 and entries[0].is_dir():
+            wrapper = entries[0]
+            for item in list(wrapper.iterdir()):
+                item.rename(output_dir / item.name)
+            wrapper.rmdir()
+
+        if progress_callback:
+            progress_callback(100.0, "completed", 0, 0)
+
+        files = sorted(output_dir.rglob("*.upk")) + sorted(output_dir.rglob("*.udk"))
+        return files or None
+
+    @staticmethod
+    def _extract(payload: BytesIO, output_dir: Path) -> None:
+        with zipfile.ZipFile(payload) as archive:
+            archive.extractall(output_dir)

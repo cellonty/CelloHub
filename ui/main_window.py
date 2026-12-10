@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QVBoxLayout, QWidget
+
+from config import COLORS
+from i18n import tr
+from ui.animations import fade_in
+from ui.styles import STYLES
+from ui.widgets.downloads_bar import DownloadsBar
+from ui.widgets.library_tab import LibraryTab
+from ui.widgets.settings_tab import SettingsTab
+from ui.widgets.sidebar import Sidebar
+from ui.widgets.topbar import TopBar
+from ui.widgets.workshop_tab import WorkshopTab
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: dict | None = None):
+        super().__init__()
+        settings = settings or {}
+        self.setWindowTitle(tr("app.title"))
+        icon_path = Path(__file__).resolve().parent.parent / "assets" / "logo.ico"
+        if icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+        self.resize(1400, 900)
+        self.setStyleSheet(STYLES)
+
+        self.sidebar = Sidebar()
+        self.topbar = TopBar()
+        self.workshop_tab = WorkshopTab()
+        self.library_tab = LibraryTab()
+        self.settings_tab = SettingsTab()
+
+        self.stacked = QStackedWidget()
+        self.stacked.addWidget(self.workshop_tab)
+        self.stacked.addWidget(self.library_tab)
+        self.stacked.addWidget(self.settings_tab)
+
+        self.downloads_bar = DownloadsBar()
+
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(0)
+        right.addWidget(self.topbar)
+        right.addWidget(self.stacked, 1)
+        right.addWidget(self.downloads_bar)
+        right_widget = QWidget()
+        right_widget.setLayout(right)
+
+        layout = QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.sidebar)
+        layout.addWidget(right_widget)
+        central = QWidget()
+        central.setLayout(layout)
+        self.setCentralWidget(central)
+
+        self.sidebar.workshop_btn.clicked.connect(self.show_workshop_tab)
+        self.sidebar.library_btn.clicked.connect(self.show_library_tab)
+        self.sidebar.settings_btn.clicked.connect(self.show_settings_tab)
+        self.show_workshop_tab()
+
+        if settings.get("game_path"):
+            self.settings_tab.set_game_path(settings["game_path"])
+        self.settings_tab.set_language(str(settings.get("language") or "en"))
+
+    def _switch_to(self, widget, button) -> None:
+        if self.stacked.currentWidget() is widget:
+            return
+        self.stacked.setCurrentWidget(widget)
+        self.sidebar.set_active(button)
+        fade_in(widget, duration=180)
+        self.topbar.setVisible(widget is not self.settings_tab)
+
+    def show_workshop_tab(self) -> None:
+        self._switch_to(self.workshop_tab, self.sidebar.workshop_btn)
+
+    def show_library_tab(self) -> None:
+        self._switch_to(self.library_tab, self.sidebar.library_btn)
+
+    def show_settings_tab(self) -> None:
+        self._switch_to(self.settings_tab, self.sidebar.settings_btn)

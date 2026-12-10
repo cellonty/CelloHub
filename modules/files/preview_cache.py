@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+from pathlib import Path
+
+import aiohttp
+
+logger = logging.getLogger(__name__)
+
+THUMB_SIZE = (280, 158)
+
+
+class PreviewCache:
+    def __init__(self, cache_dir: Path):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def path_for(self, url: str) -> Path:
+        digest = hashlib.sha1((url or "").encode("utf-8")).hexdigest()
+        return self.cache_dir / f"{digest}.img"
+
+    def thumb_path(self, url: str) -> Path:
+        digest = hashlib.sha1((url or "").encode("utf-8")).hexdigest()
+        width, height = THUMB_SIZE
+        return self.cache_dir / f"{digest}_{width}x{height}.jpg"
+
+    def local_path(self, url: str) -> Path | None:
+        if not url:
+            return None
+        candidate = self.path_for(url)
+        return candidate if candidate.exists() else None
+
+    def display_path(self, url: str) -> Path | None:
+        if not url:
+            return None
+        thumb = self.thumb_path(url)
+        if thumb.exists():
+            return thumb
+        return self.local_path(url)
+
+    async def fetch(self, session: aiohttp.ClientSession, url: str) -> Path | None:
+        if not url:
+            return None
+        target = self.path_for(url)
+        if target.exists():
+            await self._ensure_thumb(target, url)
+            return target
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as response:
+                if response.status != 200:
+                    return None
+                target.write_bytes(await response.read())
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+            logger.debug("Preview download failed (%s): %s", url, exc)
+            return None
+        await self._ensure_thumb(target, url)
+        return target
+
+    async def _ensure_thumb(self, source: Path, url: str) -> None:
+        thumb = self.thumb_path(url)
+        if thumb.exists():
+            return
+        try:
+            await asyncio.to_thread(self._make_thumb, source, thumb)
+        except Exception as exc:
+            logger.debug("Thumbnail failed (%s): %s", url, exc)
+
+    @staticmethod
+    def _make_thumb(source: Path, target: Path) -> None:
+        from PIL import Image
+
+        with Image.open(source) as image:
+            image = image.convert("RGB")
+            image.thumbnail(THUMB_SIZE, Image.LANCZOS)
+            image.save(target, "JPEG", quality=82)
+
+    async def warm(self, urls: list[str], concurrency: int = 6) -> None:
+        pending = [url for url in dict.fromkeys(urls) if url and not self.thumb_path(url).exists()]
+        if not pending:
+            return
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async def worker(session: aiohttp.ClientSession, url: str) -> None:
+            async with semaphore:
+                await self.fetch(session, url)
+
+        async with aiohttp.ClientSession() as session:
+            await asyncio.gather(*(worker(session, url) for url in pending), return_exceptions=True)
