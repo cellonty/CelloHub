@@ -669,7 +669,11 @@ class AppController(QObject):
             owner = self._map_name_for_slot(slot)
             states[slot] = owner or slot_display_name(slot)
 
-        suggested = suggest_slot(map_name + " " + files[0].stem, available)
+        last_slot = str(info.get("last_slot") or "")
+        if last_slot and last_slot in available:
+            suggested = last_slot
+        else:
+            suggested = suggest_slot(map_name + " " + files[0].stem, available)
         dialog = SlotDialog(map_name, available, states, suggested, self.window)
 
         def install(slot: str) -> None:

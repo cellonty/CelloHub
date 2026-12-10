@@ -258,6 +258,8 @@ class MapFileManager:
         restored = 0
         if slot and self.slots.restore(slot):
             restored = 1
+        if slot:
+            info["last_slot"] = slot
         info.pop("active_slot", None)
         self.save_map_info(item_id, info)
         return restored
@@ -265,8 +267,11 @@ class MapFileManager:
     def deactivate_all(self) -> int:
         restored = self.slots.restore_all()
         for info in self.get_all_maps():
-            if info.pop("active_slot", None) is not None:
-                self.save_map_info(str(info.get("id")), info)
+            slot = info.pop("active_slot", None)
+            if slot is None:
+                continue
+            info["last_slot"] = slot
+            self.save_map_info(str(info.get("id")), info)
         return restored
 
     def active_slot_of(self, item_id: str) -> str | None:
