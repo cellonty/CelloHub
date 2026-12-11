@@ -1,6 +1,7 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 import aiohttp
-from PySide6.QtCore import QLockFile, QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from config import APP_DATA, BACKUP_DIR, MAPS_DIR
@@ -29,11 +30,29 @@ from ui.main_window import MainWindow
 from ui.widgets.map_details_dialog import MapDetailsDialog
 from ui.widgets.slot_dialog import SlotDialog
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[logging.FileHandler(APP_DATA / "app.log", encoding="utf-8"), logging.StreamHandler()],
-)
+def configure_logging() -> None:
+    handlers: list[logging.Handler] = []
+    candidates = [APP_DATA / "app.log"]
+    import tempfile
+
+    candidates.append(Path(tempfile.gettempdir()) / "CellHub" / "app.log")
+    for path in candidates:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handlers.append(logging.FileHandler(path, encoding="utf-8"))
+            break
+        except OSError:
+            continue
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        handlers=handlers or [logging.NullHandler()],
+    )
+
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
 SETTINGS_FILE = APP_DATA / "settings.json"
@@ -885,11 +904,11 @@ def main() -> None:
 
     app = QApplication(sys.argv)
 
-    lock = QLockFile(str(APP_DATA / "instance.lock"))
-    lock.setStaleLockTime(0)
-    if not lock.tryLock(200):
+    if not storage.acquire_instance_lock(APP_DATA):
+        logger.info("Another CellHub instance is running")
         QMessageBox.information(None, tr("app.title"), tr("error.already_running"))
         return
+    atexit.register(storage.release_instance_lock, APP_DATA)
 
     thread = QThread()
     worker = AsyncWorker()

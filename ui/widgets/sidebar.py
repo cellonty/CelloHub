@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from config import COLORS
+from config import COLORS, resource_path
 from i18n import tr
 
 NAV_STYLES = """
@@ -93,7 +93,7 @@ class Sidebar(QWidget):
     @staticmethod
     def _logo_path() -> Path | None:
         for name in ("logo.png", "logo.ico"):
-            candidate = Path(__file__).resolve().parents[2] / "assets" / name
+            candidate = resource_path("assets", name)
             if candidate.exists():
                 return candidate
         return None

@@ -5,7 +5,7 @@ from pathlib import Path
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QStackedWidget, QVBoxLayout, QWidget
 
-from config import COLORS
+from config import COLORS, resource_path
 from i18n import tr
 from ui.animations import fade_in
 from ui.styles import STYLES
@@ -22,7 +22,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         settings = settings or {}
         self.setWindowTitle(tr("app.title"))
-        icon_path = Path(__file__).resolve().parent.parent / "assets" / "logo.ico"
+        icon_path = resource_path("assets", "logo.ico")
         if icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(1400, 900)

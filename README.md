@@ -16,7 +16,14 @@ version, and the interface ships in English and Russian (English by default).
 
 Stack: **Python 3.10+ / PySide6**, `aiohttp` + `BeautifulSoup4`, `psutil`, `Pillow`.
 
-## Run
+## Install
+
+### Ready-to-use build (no Python needed)
+
+Download `CellHub.exe` from the [Releases](../../releases) page and run it. Windows may show
+SmartScreen once because the file is not code-signed: *More info → Run anyway*.
+
+### From source
 
 ```bat
 install.bat
@@ -32,6 +39,14 @@ python main.py
 
 Dependency versions are not pinned, so pip picks builds compatible with your Python
 (tested on Python 3.14 with PySide6 6.12.1).
+
+### Build the executable yourself
+
+```bat
+build.bat
+```
+
+Produces `dist\CellHub.exe` (single file, ~72 MB) with PyInstaller.
 
 ## Map sources
 

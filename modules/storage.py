@@ -22,6 +22,44 @@ DEFAULT_SETTINGS = {
 }
 
 
+def process_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+
+        return psutil.pid_exists(pid)
+    except Exception:
+        return False
+
+
+def acquire_instance_lock(app_data: Path) -> bool:
+    lock_path = Path(app_data) / "instance.lock"
+    pid = os.getpid()
+    try:
+        if lock_path.exists():
+            content = lock_path.read_text(encoding="utf-8", errors="ignore").split()
+            other = int(content[0]) if content and content[0].isdigit() else 0
+            if other and other != pid and process_alive(other):
+                return False
+        lock_path.write_text(f"{pid}\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        logger.warning("Could not write instance lock: %s", exc)
+        return True
+
+
+def release_instance_lock(app_data: Path) -> None:
+    lock_path = Path(app_data) / "instance.lock"
+    try:
+        if lock_path.exists():
+            content = lock_path.read_text(encoding="utf-8", errors="ignore").split()
+            if content and content[0].isdigit() and int(content[0]) == os.getpid():
+                lock_path.unlink()
+    except OSError:
+        pass
+
+
 def read_json(path: Path, default):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
